@@ -5,6 +5,20 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 // @ts-ignore -- plain JS module, bundled by esbuild
 import { createGatewayAuth, AuthError } from "./blue-mcp-auth.js";
+import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
+
+/** Drop an MCP-Protocol-Version this SDK doesn't know (newer clients), so the SDK uses its default instead of a 400.
+ *  The SDK transport reads rawHeaders, so strip it there too. */
+function dropUnsupportedProtocolVersion(req: express.Request): void {
+  const pv = req.headers["mcp-protocol-version"];
+  if (!pv || SUPPORTED_PROTOCOL_VERSIONS.includes(String(pv))) return;
+  delete req.headers["mcp-protocol-version"];
+  const raw: string[] = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    if (req.rawHeaders[i].toLowerCase() !== "mcp-protocol-version") raw.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
+  }
+  req.rawHeaders = raw;
+}
 
 // ---------------------------------------------------------------------------
 // Multi-account configuration
@@ -1653,6 +1667,7 @@ async function gatewayMiddleware(req: express.Request, res: express.Response, ne
   if (req.path.startsWith("/mcp") && !(accept.includes("application/json") && accept.includes("text/event-stream"))) {
     req.headers.accept = "application/json, text/event-stream";
   }
+  if (req.path.startsWith("/mcp")) dropUnsupportedProtocolVersion(req);
   next();
 }
 
@@ -1695,6 +1710,7 @@ function legacyAuthMiddleware(req: express.Request, res: express.Response, next:
     req.headers.accept = "application/json, text/event-stream";
     console.log("[callrail-mcp] Rewrote Accept header for MCP SDK compliance");
   }
+  if (req.path.startsWith("/mcp")) dropUnsupportedProtocolVersion(req);
 
   next();
 }
