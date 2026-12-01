@@ -3,6 +3,8 @@ import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+// @ts-ignore -- plain JS module, bundled by esbuild
+import { createGatewayAuth, AuthError } from "./blue-mcp-auth.js";
 
 // ---------------------------------------------------------------------------
 // Multi-account configuration
@@ -214,10 +216,75 @@ async function acctRequest(
 }
 
 // ---------------------------------------------------------------------------
+// Blue MCP Gateway (Microsoft sign-in, per-tool permissions)
+// On only when GATEWAY_URL is set (MCP_PUBLIC_URL then required). With it on, the old
+// MCP_AUTH_TOKEN does nothing (rollback: unset GATEWAY_URL, or LEGACY_TOKEN_WITH_GATEWAY=true).
+// Levels: read < write < destructive (destructive = admins only).
+// ---------------------------------------------------------------------------
+
+const TOOL_LEVELS: Record<string, "read" | "write" | "destructive"> = {
+  // Users and roles
+  create_user: "destructive",
+  update_user: "destructive",
+  // Tracking numbers cost money
+  create_tracker: "destructive",
+  // Bulk changes to many companies
+  bulk_update_companies: "destructive",
+  // New companies can add billing
+  create_company: "destructive",
+  // Sends call data to outside services
+  create_integration: "destructive",
+  // One message or one call at a time
+  send_text_message: "write",
+  create_outbound_call: "write",
+  // Patterns, in order
+  "delete_*": "destructive",
+  "disable_*": "destructive",
+  "list_*": "read",
+  "get_*": "read",
+  "summarize_*": "read",
+  // Everything else (create/update/ignore) is "write".
+};
+
+const gateway = createGatewayAuth({
+  slug: process.env.GATEWAY_SLUG || "blue-callrail",
+  resourceName: process.env.GATEWAY_RESOURCE_NAME || "Blue CallRail",
+  toolLevels: TOOL_LEVELS,
+  legacyToken: AUTH_TOKEN,
+});
+
+interface Access {
+  can(tool: string): boolean;
+  filterTools<T extends { name: string }>(tools: T[]): T[];
+  deniedMessage(tool: string): string;
+}
+
+const DENY_ALL: Access = { can: () => false, filterTools: () => [], deniedMessage: () => "Not signed in." };
+
+/** Hides tools the caller may not use from tools/list and refuses them in tools/call. */
+function guardTools(server: McpServer, access: Access): void {
+  const handlers = (server.server as any)._requestHandlers as Map<string, (req: any, extra: any) => Promise<any>> | undefined;
+  const list = handlers?.get("tools/list");
+  const call = handlers?.get("tools/call");
+  if (!handlers || !list || !call) throw new Error("guardTools: MCP SDK tool handlers not found");
+  handlers.set("tools/list", async (req, extra) => {
+    const result = await list(req, extra);
+    return { ...result, tools: access.filterTools(result.tools ?? []) };
+  });
+  handlers.set("tools/call", async (req, extra) => {
+    const name = String(req?.params?.name ?? "");
+    if (!access.can(name)) {
+      return { content: [{ type: "text", text: access.deniedMessage(name) }], isError: true };
+    }
+    return call(req, extra);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // MCP Server factory
 // ---------------------------------------------------------------------------
 
-function createServer(): McpServer {
+function createServer(access?: Access): McpServer {
   const accountNames = Object.keys(ACCOUNTS).join(", ") || "default";
   const server = new McpServer({
     name: `callrail-mcp (accounts: ${accountNames})`,
@@ -1506,6 +1573,7 @@ function createServer(): McpServer {
     }
   );
 
+  if (access) guardTools(server, access);
   return server;
 }
 
@@ -1555,7 +1623,41 @@ const OAUTH_DISCOVERY_PATHS = new Set([
   "/register",
 ]);
 
-app.use((req, res, next) => {
+// Gateway on: Microsoft sign-in replaces the token check below.
+async function gatewayMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  console.log(`[callrail-mcp] Incoming: ${req.method} ${req.path}`);
+  if (gateway.isMetadataPath(req.path)) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    return res.json(gateway.protectedResourceMetadata());
+  }
+  if (OAUTH_DISCOVERY_PATHS.has(req.path) || req.path.startsWith("/.well-known/")) {
+    return res.status(404).json({ error: "not_found" });
+  }
+  if (PUBLIC_PATHS.has(req.path) || req.method === "OPTIONS") return next();
+  try {
+    const query = new URLSearchParams();
+    for (const [k, v] of Object.entries(req.query)) if (typeof v === "string") query.set(k, v);
+    const ctx = await gateway.authenticate(req.headers, query);
+    res.locals.access = ctx;
+    console.log(`[callrail-mcp] Auth OK via ${ctx.via}${ctx.email ? ` (${ctx.email})` : ""}`);
+  } catch (e) {
+    if (e instanceof AuthError) {
+      const err = e as any;
+      console.warn(`[callrail-mcp] ${err.status}: ${err.description}`);
+      for (const [k, v] of Object.entries(err.headers)) res.setHeader(k, String(v));
+      return res.status(err.status).json(err.body());
+    }
+    return next(e);
+  }
+  const accept = req.headers.accept || "";
+  if (req.path.startsWith("/mcp") && !(accept.includes("application/json") && accept.includes("text/event-stream"))) {
+    req.headers.accept = "application/json, text/event-stream";
+  }
+  next();
+}
+
+// Gateway off: the original MCP_AUTH_TOKEN gate, unchanged.
+function legacyAuthMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
   console.log(`[callrail-mcp] Incoming: ${req.method} ${req.path}`);
 
   // OAuth discovery probes: 404 (not 401) so clients fall back to ?token= auth.
@@ -1595,7 +1697,9 @@ app.use((req, res, next) => {
   }
 
   next();
-});
+}
+
+app.use(gateway.enabled ? gatewayMiddleware : legacyAuthMiddleware);
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -1605,7 +1709,7 @@ app.get("/", (_req, res) => {
     service: "callrail-mcp",
     status: "ok",
     mcp_endpoint: "/mcp",
-    auth: "query param (?token=) or Bearer header",
+    auth: gateway.enabled ? "Microsoft sign-in via Blue MCP Gateway" : "query param (?token=) or Bearer header",
     token_configured: !!AUTH_TOKEN,
   });
 });
@@ -1616,7 +1720,7 @@ app.get("/health", (_req, res) => {
 
 app.all(["/mcp", "/mcp/"], async (req, res) => {
   try {
-    const server = createServer();
+    const server = createServer(gateway.enabled ? (res.locals.access ?? DENY_ALL) : undefined);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });

@@ -50,6 +50,21 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that co
    https://[service-name]-production.up.railway.app/mcp
    ```
 
+## Sign-in (Blue MCP Gateway)
+
+Without `GATEWAY_URL` the server keeps the old gate: `MCP_AUTH_TOKEN` as `?token=` or `Authorization: Bearer`.
+
+To switch to Microsoft sign-in with per-tool permissions, set:
+
+- `GATEWAY_URL` – the Blue MCP Gateway base URL (turns the gateway on)
+- `MCP_PUBLIC_URL` – `https://callrail-mcp-production.up.railway.app/mcp` (required with the gateway)
+- `GATEWAY_SLUG` – optional, default `blue-callrail`
+
+With the gateway on, the old token does nothing. Tool levels are in `TOOL_LEVELS` in `index.ts`
+(deletes, disables, user changes, new trackers, new companies, new integrations and bulk company
+updates are admin only). Rollback: unset `GATEWAY_URL`, or set `LEGACY_TOKEN_WITH_GATEWAY=true` to
+accept the old token as well. Tests: `npm run build && npm test`.
+
 ## Connect to Claude.ai
 
 1. Go to **Claude.ai → Settings → Connectors**
